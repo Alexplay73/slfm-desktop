@@ -76,7 +76,7 @@ hide system folders, transferable) fill the panel in one click — then you can 
    target\release\slfm-desktop.exe
    ```
 
-   Or grab a prebuilt `slfm-desktop.exe` from the Releases page.
+   Or grab the prebuilt Windows bundle from [Releases](https://github.com/Alexplay73/slfm-desktop/releases): unzip it, run `install.cmd`, then `python tools\slfm_creds.py --user "First Last"`.
 
 ## Command line
 
