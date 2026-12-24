@@ -1,0 +1,6 @@
+/target
+/linden
+/bridge/build
+/bridge/bin
+/bridge/obj
+*.csv
