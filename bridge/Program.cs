@@ -387,6 +387,53 @@ namespace Slfm
                         return new() { ["ok"] = true, ["term"] = term, ["count"] = hits.Count, ["hits"] = hits.Take(200).ToList(), ["truncated"] = hits.Count > 200 };
                     }
 
+                    case "readasset":
+                    {
+                        // Notecard / LSLText source for one inventory item (agent inventory).
+                        // SL gives scripts asset UUID zero -> must request through the inventory-item
+                        // source (SourceType.SimInventoryItem, 100-byte param with the item UUID),
+                        // exactly what the viewer's LLAssetStorage::getInvItemAsset does.
+                        var b = Find(S("id"));
+                        if (b == null && UUID.TryParse(S("id"), out var rqItem))
+                        {
+                            // cached-scan items are not in the live store -> ask the server for this one item
+                            try
+                            {
+                                var fetched = await client!.Inventory.FetchItemAsync(rqItem, agentId, CancellationToken.None);
+                                if (fetched != null) { Known[S("id")] = fetched; b = fetched; }
+                            }
+                            catch (Exception ex) { Log("fetch item: " + ex.Message); }
+                        }
+                        if (b is not InventoryItem it) return new() { ["ok"] = false, ["error"] = "item not found: " + S("id") };
+                        if (it.AssetType != AssetType.Notecard && it.AssetType != AssetType.LSLText)
+                            return new() { ["ok"] = false, ["error"] = "not a notecard or script: " + it.AssetType };
+                        using var actx = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+                        LibreMetaverse.Assets.Asset? asset;
+                        try { asset = await client!.Assets.RequestInventoryAssetAsync(it, true, UUID.Random(), actx.Token); }
+                        catch (OperationCanceledException) { return new() { ["ok"] = false, ["error"] = "asset download timed out" }; }
+                        if (asset == null || asset.AssetData == null || asset.AssetData.Length == 0)
+                            return new() { ["ok"] = false, ["error"] = "asset download failed (permission or empty asset)", ["type"] = it.AssetType.ToString() };
+                        string text;
+                        if (it.AssetType == AssetType.Notecard)
+                        {
+                            string? body = null;
+                            try
+                            {
+                                var nc = new LibreMetaverse.Assets.AssetNotecard { AssetData = asset.AssetData };
+                                nc.Decode();
+                                body = nc.BodyText;
+                            }
+                            catch (Exception ex) { Log("notecard decode: " + ex.Message); }
+                            text = body ?? System.Text.Encoding.UTF8.GetString(asset.AssetData);
+                        }
+                        else
+                        {
+                            text = System.Text.Encoding.UTF8.GetString(asset.AssetData);
+                        }
+                        if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
+                        return new() { ["ok"] = true, ["id"] = it.UUID.ToString(), ["name"] = it.Name, ["type"] = it.AssetType.ToString(), ["bytes"] = asset.AssetData.Length, ["text"] = text };
+                    }
+
                     case "quit":
                         return new() { ["ok"] = true, ["bye"] = true };
 

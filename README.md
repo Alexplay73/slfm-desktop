@@ -11,11 +11,20 @@ whole inventory with a rich set of conditions, and rename / move / copy / delete
 
 - **Folder tree** (left): the real inventory hierarchy, expand/collapse, click to open,
   double-click to expand or jump into a folder.
+- **Login screen**: sign in as any avatar — pick a saved account or type name / password / grid
+  URI (Second Life or an OpenSim grid). Accounts are remembered in
+  `%LOCALAPPDATA%\hermes\slfm\accounts.json` and each avatar keeps its own scan cache, so alt
+  inventories are one click away. The top bar's **⇄ Account** button logs out and returns to
+  the login screen.
 - **Table** (center): Name · Type · Perms (C/M/T) · Sale · Date · Folder path, per-row checkbox,
   multi-select, double-click a folder to open it or an item to show its details.
 - **Advanced filter panel** (right), see below.
 - **Live edits** (all write to the grid): new folder, rename (F2), copy →, move →, delete
   (confirmed; system folders are protected), info, refresh (F5), Ctrl+F to focus the search box.
+- **Open in Notepad** (`📝 Open in Notepad (F4)` button, F4, or the button in the Info dialog):
+  downloads the text of a Notecard or the source of a script from the grid and opens it in
+  Windows Notepad (`%LOCALAPPDATA%\hermes\slfm\cache\text\<name>.txt|.lsl`). Read only — edits
+  are never uploaded back.
 - **CSV export** of the current result set (UTF-8 with BOM, opens cleanly in Excel).
 - **Whole-inventory scan** with a persistent cache, so cross-folder filters are instant after the
   first scan.
@@ -66,8 +75,10 @@ hide system folders, transferable) fill the panel in one click — then you can 
    ```
 
    This writes `%LOCALAPPDATA%\hermes\slfm\default.json` = `{"uri", "user", "pass"}`.
-   For an OpenSim grid add `--name opensim --uri http://your-grid:9000/`. The GUI's top bar has an
-   *identity* dropdown that lists every `*.json` in that folder.
+   For an OpenSim grid add `--name opensim --uri http://your-grid:9000/`. The login screen can
+   also create this file for you: it prefills from `default.json` (or the last saved account)
+   and writes `default.json` on **Connect** (or `session.json` when *Remember this account* is
+   unchecked).
 
 3. **Build and run the GUI**:
 
@@ -81,13 +92,15 @@ hide system folders, transferable) fill the panel in one click — then you can 
 ## Command line
 
 ```
-slfm-desktop.exe                    open the GUI
+slfm-desktop.exe                    open the GUI (login screen first)
+slfm-desktop.exe --auto             skip the login screen, connect with the saved credentials
 slfm-desktop.exe --scan             open the GUI and scan the whole inventory on connect
-slfm-desktop.exe --creds <json>     use another credentials file
+slfm-desktop.exe --creds <json>     use another credentials file (implies --auto)
 slfm-desktop.exe --preset <n>       start with preset n applied (whole-inventory scope)
 slfm-desktop.exe --shot <png>       open the GUI, save a screenshot once loaded, exit
 slfm-desktop.exe --selftest         headless: connect, scan, run presets/searches, write CSV
 slfm-desktop.exe --write-test       headless: mkdir → copy → rename → delete a temp folder, then clean up
+slfm-desktop.exe --text-test <id>   headless: download a notecard/script by item UUID, write it, open Notepad
 ```
 
 ## Architecture
@@ -102,7 +115,14 @@ Second Life Agni / OpenSim  (login + inventory capabilities)
 ```
 
 - The bridge owns the protocol and the LibreMetaverse calls; the Rust side only speaks JSON lines.
-  Bridge ops used: `list`, `info`, `mkdir`, `rename`, `copy`, `move`, `delete`, `ping`, `quit`.
+  Bridge ops used: `list`, `info`, `mkdir`, `rename`, `copy`, `move`, `delete`, `readasset`, `ping`, `quit`.
+- `readasset` (notecard text / script source): SL gives scripts **asset UUID zero**, so the bridge
+  requests through the inventory-item source (`RequestInventoryAssetAsync` → UDP transfer with the
+  100-byte agent/item/asset param block, the same call the official viewer's
+  `LLAssetStorage::getInvItemAsset` makes). Offline-scanned items are fetched first with
+  `FetchItemAsync`. Notecard payloads are `Linden text version 2` documents, decoded with
+  `AssetNotecard.Decode()`; scripts are plain UTF-8 `AssetScriptText`. Script source needs Copy
+  **and** Modify permission — without Modify SL refuses and the UI shows the error.
 - `src/bridge.rs` spawns the bridge hidden (`CREATE_NO_WINDOW`), one worker thread serialises calls
   and forwards events to the UI thread over an `mpsc` channel.
 - `src/filter.rs` holds the filter model, presets, the matching engine and CSV export.
@@ -133,6 +153,7 @@ Measured against a real Second Life inventory (3 179 folders / 22 498 items):
 | For-sale preset | 216 items |
 | Objects / Clothing+Bodyparts / Animations | 7 523 / 3 136 / 3 800 |
 | `--write-test` on the live server | 7/7 steps (mkdir → copy → rename → delete), inventory left clean |
+| `--text-test` on the live server (notecard `23184c14…`, script `0e8b3508…`) | notecard 2 502 B → 1 653 chars, `radio.lsl` 14 555 B → valid LSL source, Notepad opened on both |
 
 ## Limitations
 

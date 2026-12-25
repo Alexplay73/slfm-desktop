@@ -6,6 +6,7 @@ use crate::filter::{
 use crate::model::Entry;
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -22,6 +23,119 @@ enum Conn {
     Connecting,
     Ready,
     Failed,
+}
+
+/// Which screen is showing: the login form or the inventory browser.
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum Screen {
+    Login,
+    Main,
+}
+
+pub const SL_LOGIN_URI: &str = "https://login.agni.lindenlab.com/cgi-bin/login.cgi";
+pub const OPENSIM_LOGIN_URI: &str = "http://144.24.167.73:9000/";
+
+/// One saved avatar account (accounts.json). Passwords are stored in clear text, like the
+/// bridge credentials file always was — the tool needs to hand them to the bridge process.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Account {
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    uri: String,
+    #[serde(default)]
+    pass: String,
+}
+
+struct LoginState {
+    accounts: Vec<Account>,
+    sel: Option<usize>,
+    user: String,
+    uri: String,
+    pass: String,
+    remember: bool,
+    fresh: bool,
+    error: Option<String>,
+}
+
+fn accounts_file() -> PathBuf {
+    bridge::creds_dir().join("accounts.json")
+}
+
+fn load_accounts() -> Vec<Account> {
+    std::fs::read_to_string(accounts_file())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<Account>>(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_accounts(list: &[Account]) {
+    let dir = bridge::creds_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(accounts_file(), serde_json::to_string_pretty(list).unwrap_or_default());
+}
+
+/// Short grid label for the account list.
+fn grid_short(uri: &str) -> String {
+    let u = uri.to_lowercase();
+    if u.contains("agni") || u.contains("lindenlab") {
+        "Second Life".to_string()
+    } else if u.contains("9000") || u.contains("opensim") {
+        "OpenSim".to_string()
+    } else if uri.chars().count() > 40 {
+        format!("{}…", uri.chars().take(40).collect::<String>())
+    } else {
+        uri.to_string()
+    }
+}
+
+/// File-name-safe version of an inventory item name (used for the Notepad temp files).
+fn safe_file_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    out = out.trim().trim_end_matches('.').trim().to_string();
+    if out.is_empty() {
+        out = "item".to_string();
+    }
+    if out.chars().count() > 80 {
+        out = out.chars().take(80).collect();
+    }
+    out
+}
+
+/// Writes the downloaded notecard text / script source under
+/// `%LOCALAPPDATA%\hermes\slfm\cache\text\<name>.lsl|.txt` and returns the path.
+pub fn write_text_file(name: &str, kind: &str, text: &str) -> Result<PathBuf, String> {
+    let ext = if kind == "LSLText" { "lsl" } else { "txt" };
+    let dir = bridge::creds_dir().join("cache").join("text");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    let base = safe_file_name(name);
+    let lower = base.to_lowercase();
+    let fname = if lower.ends_with(&format!(".{ext}")) {
+        base
+    } else {
+        format!("{base}.{ext}")
+    };
+    let path = dir.join(fname);
+    std::fs::write(&path, text.as_bytes()).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// Opens a file in Windows Notepad (read only from our side: nothing is uploaded back).
+pub fn open_in_notepad(path: &std::path::Path) -> Result<(), String> {
+    std::process::Command::new("notepad.exe")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("could not start Notepad: {e}"))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -41,6 +155,7 @@ enum Pending {
     Move { dest: String, dest_name: String },
     Delete,
     Info,
+    AssetText { name: String, kind: String },
 }
 
 #[derive(Default)]
@@ -95,7 +210,6 @@ struct ShotState {
 // ---------------------------------------------------------------- uygulama
 
 pub struct App {
-    creds_files: Vec<PathBuf>,
     creds_path: PathBuf,
     dll_path: PathBuf,
     cmd_tx: Option<Sender<Cmd>>,
@@ -104,6 +218,8 @@ pub struct App {
     info: Option<ReadyInfo>,
     error: Option<String>,
     started: Instant,
+    screen: Screen,
+    login: LoginState,
 
     folders: HashMap<String, Entry>,
     children: HashMap<String, Vec<String>>,
@@ -162,7 +278,7 @@ fn cache_file(agent: &str) -> PathBuf {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>, creds: Option<PathBuf>, auto_scan: bool, preset: Option<usize>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>, creds: Option<PathBuf>, auto_scan: bool, preset: Option<usize>, auto_connect: bool) -> Self {
         install_fonts(&cc.egui_ctx);
         cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
         cc.egui_ctx.all_styles_mut(|s| {
@@ -184,8 +300,38 @@ impl App {
             .or_else(|| creds_files.first().cloned())
             .unwrap_or_else(bridge::default_creds);
 
+        // login form: prefill from the last saved account, else from the existing credentials file
+        let accounts = load_accounts();
+        let mut login = LoginState {
+            accounts,
+            sel: None,
+            user: String::new(),
+            uri: SL_LOGIN_URI.to_string(),
+            pass: String::new(),
+            remember: true,
+            fresh: true,
+            error: None,
+        };
+        if let Some(a) = login.accounts.first().cloned() {
+            login.sel = Some(0);
+            login.user = a.user.clone();
+            if !a.uri.is_empty() {
+                login.uri = a.uri.clone();
+            }
+            login.pass = a.pass.clone();
+            login.remember = !a.pass.is_empty();
+        } else if let Ok(t) = std::fs::read_to_string(&creds_path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                login.user = v.get("user").and_then(Value::as_str).unwrap_or("").to_string();
+                login.pass = v.get("pass").and_then(Value::as_str).unwrap_or("").to_string();
+                let u = v.get("uri").and_then(Value::as_str).unwrap_or("");
+                if !u.is_empty() {
+                    login.uri = u.to_string();
+                }
+            }
+        }
+
         let mut app = App {
-            creds_files,
             creds_path,
             dll_path: bridge::default_dll(),
             cmd_tx: None,
@@ -194,6 +340,8 @@ impl App {
             info: None,
             error: None,
             started: Instant::now(),
+            screen: if auto_connect { Screen::Main } else { Screen::Login },
+            login,
             folders: HashMap::new(),
             children: HashMap::new(),
             current: None,
@@ -233,7 +381,9 @@ impl App {
             app.pool_dirty = true;
             app.view_dirty = true;
         }
-        app.connect();
+        if auto_connect {
+            app.connect();
+        }
         app
     }
 
@@ -244,6 +394,7 @@ impl App {
         self.conn = Conn::Connecting;
         self.error = None;
         self.info = None;
+        self.dialog = Dialog::None;
         self.pending = None;
         self.queue.clear();
         self.scan = ScanState::default();
@@ -266,6 +417,75 @@ impl App {
         self.cmd_tx = Some(cmd_tx);
         bridge::spawn_worker(self.creds_path.clone(), self.dll_path.clone(), ev_tx, cmd_rx);
         self.set_msg("connecting…", false);
+    }
+
+    /// Login form submitted: write the credentials file the bridge reads, remember the account
+    /// when asked, and start the login. The screen only switches to the browser on success.
+    fn login_submit(&mut self) {
+        let user = self.login.user.trim().to_string();
+        let uri = self.login.uri.trim().to_string();
+        let pass = self.login.pass.clone();
+        if user.is_empty() || uri.is_empty() || pass.is_empty() {
+            self.login.error = Some("Avatar name, password and grid address are all required.".to_string());
+            return;
+        }
+        if !user.contains(' ') {
+            self.login.error = Some("Avatar name must be 'First Last' (two words) — the bridge logs in with both parts.".to_string());
+            return;
+        }
+        let dir = bridge::creds_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let path = if self.login.remember { dir.join("default.json") } else { dir.join("session.json") };
+        let payload = json!({ "uri": uri, "user": user, "pass": pass });
+        if let Err(e) = std::fs::write(&path, serde_json::to_string_pretty(&payload).unwrap_or_default()) {
+            self.login.error = Some(format!("could not write the credentials file: {e}"));
+            return;
+        }
+        if self.login.remember {
+            // most recent account first, so the next start prefills it
+            let mut list = self.login.accounts.clone();
+            list.retain(|a| !(a.user.eq_ignore_ascii_case(&user) && a.uri == uri));
+            list.insert(0, Account { user: user.clone(), uri: uri.clone(), pass: pass.clone() });
+            save_accounts(&list);
+            self.login.sel = Some(0);
+            self.login.accounts = list;
+        }
+        self.creds_path = path;
+        self.login.error = None;
+        self.connect();
+    }
+
+    /// Log out and go back to the login screen (same account can reconnect or pick another).
+    fn action_logout(&mut self) {
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.send(Cmd::Stop);
+        }
+        self.ev_rx = None;
+        self.conn = Conn::Idle;
+        self.info = None;
+        self.error = None;
+        self.dialog = Dialog::None;
+        self.pending = None;
+        self.queue.clear();
+        self.scan = ScanState::default();
+        self.resume = None;
+        self.scan_items.clear();
+        self.scan_folders.clear();
+        self.folders.clear();
+        self.children.clear();
+        self.entries.clear();
+        self.current = None;
+        self.expanded.clear();
+        self.selected.clear();
+        self.current_row = None;
+        self.data_version += 1;
+        self.pool_dirty = true;
+        self.view_dirty = true;
+        self.screen = Screen::Login;
+        self.login.error = None;
+        self.login.fresh = true;
+        self.login.pass.clear();
+        self.set_msg("logged out", false);
     }
 
     fn set_msg(&mut self, s: impl Into<String>, err: bool) {
@@ -324,6 +544,7 @@ impl App {
                         uri: v.get("uri").and_then(Value::as_str).unwrap_or("").to_string(),
                     };
                     self.conn = Conn::Ready;
+                    self.screen = Screen::Main;
                     self.set_msg(format!("connected: {}", info.name), false);
                     self.folders.insert(
                         info.root.clone(),
@@ -350,6 +571,9 @@ impl App {
                 Ev::Ready(Err(e)) => {
                     self.conn = Conn::Failed;
                     self.error = Some(e.clone());
+                    if self.screen == Screen::Login {
+                        self.login.error = Some(e.clone());
+                    }
                     self.set_msg(format!("connection error: {e}"), true);
                 }
                 Ev::Resp { op: _, result } => self.on_response(result),
@@ -535,6 +759,23 @@ impl App {
                 }
                 Ok(v) => self.set_msg(format!("info: {}", err_text(&v)), true),
                 Err(e) => self.set_msg(format!("info: {e}"), true),
+            },
+            Pending::AssetText { name, kind } => match res {
+                Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    let text = v.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                    match write_text_file(&name, &kind, &text) {
+                        Ok(path) => match open_in_notepad(&path) {
+                            Ok(_) => self.set_msg(
+                                format!("opened in Notepad: {} ({} bytes, read only — edits are not uploaded)", path.display(), text.len()),
+                                false,
+                            ),
+                            Err(e) => self.set_msg(e, true),
+                        },
+                        Err(e) => self.set_msg(e, true),
+                    }
+                }
+                Ok(v) => self.set_msg(format!("read '{}' failed: {}", name, err_text(&v)), true),
+                Err(e) => self.set_msg(format!("read '{name}' failed: {e}"), true),
             },
         }
     }
@@ -960,6 +1201,33 @@ impl App {
         }
     }
 
+    /// Download the notecard text / script source of the selected row and open it in Notepad.
+    fn action_open_text(&mut self) {
+        let ids = self.selected_ids();
+        if ids.len() != 1 {
+            self.set_msg("select one notecard or script to open in Notepad", true);
+            return;
+        }
+        self.action_open_text_id(ids[0].clone());
+    }
+
+    fn action_open_text_id(&mut self, id: String) {
+        let Some(e) = self.pool.iter().find(|e| e.id == id).cloned() else {
+            self.set_msg("item is not in the current result list", true);
+            return;
+        };
+        if e.is_folder() || (e.type_ != "Notecard" && e.type_ != "LSLText") {
+            self.set_msg(format!("Notepad can only open Notecards and scripts (this is {})", e.type_label()), true);
+            return;
+        }
+        self.push_call(
+            "readasset",
+            json!({ "id": id }),
+            Pending::AssetText { name: e.name.clone(), kind: e.type_.clone() },
+        );
+        self.set_msg(format!("downloading '{}' …", e.name), false);
+    }
+
     fn do_mkdir(&mut self, name: String) {
         let Some(folder) = self.current.clone() else { return };
         let send_folder = if folder == self.root_id() { "root".to_string() } else { folder.clone() };
@@ -1110,17 +1378,23 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
         self.poll_events();
+
+        if self.screen == Screen::Login {
+            self.ui_login(ui);
+            self.ui_dialogs(ctx);
+        } else {
         self.pump();
         self.ensure_view();
 
         // keyboard shortcuts
         if matches!(self.dialog, Dialog::None) {
-            let (f5, f2, del, ctrl_f) = ctx.input(|i| {
+            let (f5, f2, del, ctrl_f, f4) = ctx.input(|i| {
                 (
                     i.key_pressed(egui::Key::F5),
                     i.key_pressed(egui::Key::F2),
                     i.key_pressed(egui::Key::Delete),
                     i.modifiers.command && i.key_pressed(egui::Key::F),
+                    i.key_pressed(egui::Key::F4),
                 )
             });
             if f5 {
@@ -1135,6 +1409,9 @@ impl eframe::App for App {
             if ctrl_f {
                 self.search_focus = true;
             }
+            if f4 {
+                self.action_open_text();
+            }
         }
 
         self.ui_top(ui);
@@ -1145,12 +1422,16 @@ impl eframe::App for App {
         self.ui_filters(ui);
         self.ui_center(ui);
         self.ui_dialogs(ctx);
+        }
 
         // screenshot mode (used for verification)
         if self.shot.is_some() {
             let ready_shot = {
                 let sh = self.shot.as_ref().unwrap();
-                !sh.requested && self.conn == Conn::Ready && !self.entries.is_empty() && self.started.elapsed() > Duration::from_millis(1200)
+                let timing_ok = self.started.elapsed() > Duration::from_millis(1200);
+                !sh.requested
+                    && timing_ok
+                    && (self.screen == Screen::Login || (self.conn == Conn::Ready && !self.entries.is_empty()))
             };
             if ready_shot {
                 let sh = self.shot.as_ref().unwrap();
@@ -1184,6 +1465,134 @@ impl eframe::App for App {
 // ---------------------------------------------------------------- UI pieces
 
 impl App {
+    /// Login screen: pick a saved account or type the avatar name / password / grid URI.
+    fn ui_login(&mut self, ui: &mut egui::Ui) {
+        let mut submit = false;
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.add_space((ui.available_height() * 0.07).clamp(8.0, 80.0));
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new("SLFM Desktop").strong().size(28.0));
+                ui.label(
+                    egui::RichText::new("Second Life / OpenSim inventory manager — sign in to an avatar")
+                        .color(egui::Color32::from_gray(150)),
+                );
+            });
+            ui.add_space(16.0);
+            let form_w = 520.0;
+            let pad = ((ui.available_width() - form_w) / 2.0).max(0.0);
+            ui.horizontal(|ui| {
+                ui.add_space(pad);
+                ui.vertical(|ui| {
+                    ui.set_width(form_w);
+                    egui::Frame::group(ui.style()).inner_margin(14.0).show(ui, |ui| {
+                        ui.set_width(form_w - 28.0);
+                        if !self.login.accounts.is_empty() {
+                            ui.label(egui::RichText::new("Saved accounts").strong());
+                            ui.add_space(2.0);
+                            let accounts = self.login.accounts.clone();
+                            for (i, a) in accounts.iter().enumerate() {
+                                let label = format!("👤 {}   ·   {}", a.user, grid_short(&a.uri));
+                                let resp = ui
+                                    .selectable_label(self.login.sel == Some(i), label)
+                                    .on_hover_text(a.uri.clone());
+                                if resp.clicked() {
+                                    self.login.sel = Some(i);
+                                    self.login.user = a.user.clone();
+                                    self.login.uri = a.uri.clone();
+                                    self.login.pass = a.pass.clone();
+                                    self.login.remember = !a.pass.is_empty();
+                                    self.login.error = None;
+                                }
+                            }
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.add_sized([110.0, 20.0], egui::Label::new("Avatar name"));
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.login.user)
+                                    .hint_text("First Last")
+                                    .desired_width(330.0),
+                            );
+                            if self.login.fresh {
+                                r.request_focus();
+                                self.login.fresh = false;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_sized([110.0, 20.0], egui::Label::new("Password"));
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.login.pass)
+                                    .password(true)
+                                    .desired_width(330.0),
+                            );
+                            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                submit = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_sized([110.0, 20.0], egui::Label::new("Grid address"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.login.uri)
+                                    .hint_text(SL_LOGIN_URI)
+                                    .desired_width(330.0),
+                            )
+                            .on_hover_text("SL: https://login.agni.lindenlab.com/cgi-bin/login.cgi\nOpenSim: http://<host>:9000/");
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_space(110.0);
+                            if ui.small_button("Second Life").clicked() {
+                                self.login.uri = SL_LOGIN_URI.to_string();
+                            }
+                            if ui.small_button("OpenSim").clicked() {
+                                self.login.uri = OPENSIM_LOGIN_URI.to_string();
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.login.remember, "Remember this account");
+                            ui.label(
+                                egui::RichText::new("(saved in accounts.json; unchecked = session.json only)")
+                                    .small()
+                                    .color(egui::Color32::from_gray(130)),
+                            );
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let busy = self.conn == Conn::Connecting;
+                            let filled = !self.login.user.trim().is_empty()
+                                && !self.login.pass.is_empty()
+                                && !self.login.uri.trim().is_empty();
+                            if ui.add_enabled(!busy && filled, egui::Button::new("➜  Connect")).clicked() {
+                                submit = true;
+                            }
+                            if busy {
+                                ui.spinner();
+                                ui.label("logging in… (can take up to a minute)");
+                            }
+                        });
+                        if let Some(err) = &self.login.error {
+                            ui.add_space(4.0);
+                            ui.add(egui::Label::new(
+                                egui::RichText::new(format!("⚠ {err}")).color(egui::Color32::from_rgb(240, 120, 110)),
+                            ).wrap());
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(format!("Account list and credential files: {}", bridge::creds_dir().display()))
+                            .small()
+                            .color(egui::Color32::from_gray(130)),
+                    );
+                });
+            });
+        });
+        if submit {
+            self.login_submit();
+        }
+    }
+
     fn ui_top(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(2.0);
@@ -1208,16 +1617,13 @@ impl App {
                     if ui.add_enabled(self.conn != Conn::Connecting, egui::Button::new("⟳ Reconnect")).clicked() {
                         self.connect();
                     }
-                    let cur_name = self.creds_path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                    egui::ComboBox::from_id_salt("creds").selected_text(cur_name).width(150.0).show_ui(ui, |ui| {
-                        for f in self.creds_files.clone() {
-                            let n = f.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                            if ui.selectable_label(f == self.creds_path, n).clicked() {
-                                self.creds_path = f;
-                                self.connect();
-                            }
-                        }
-                    });
+                    if ui
+                        .button("⇄ Account")
+                        .on_hover_text("log out and sign in as another avatar")
+                        .clicked()
+                    {
+                        self.action_logout();
+                    }
                     ui.label(egui::RichText::new("identity:").small());
                 });
             });
@@ -1286,6 +1692,23 @@ impl App {
                 }
                 if ui.add_enabled(ready && has_sel, egui::Button::new("Info")).clicked() {
                     self.action_info();
+                }
+                let one_text = {
+                    let ids = self.selected_ids();
+                    ids.len() == 1
+                        && self
+                            .pool
+                            .iter()
+                            .any(|e| e.id == ids[0] && (e.type_ == "Notecard" || e.type_ == "LSLText"))
+                };
+                if ui
+                    .add_enabled(ready && one_text, egui::Button::new("📝 Open in Notepad (F4)"))
+                    .on_hover_text(
+                        "download the notecard text or script source and open it in Notepad\n(read only — nothing is uploaded back to the grid)",
+                    )
+                    .clicked()
+                {
+                    self.action_open_text();
                 }
                 ui.separator();
                 if ui.add_enabled(!self.view.is_empty(), egui::Button::new("⤒ Export CSV…")).clicked() {
@@ -2023,6 +2446,8 @@ impl App {
             }
             Dialog::Info { e } => {
                 let mut close = false;
+                let mut open_text = false;
+                let is_text = !e.is_folder() && (e.type_ == "Notecard" || e.type_ == "LSLText");
                 egui::Modal::new(egui::Id::unique("dlg_info")).show(ctx, |ui| {
                     ui.set_width(640.0);
                     ui.heading(&e.name);
@@ -2058,11 +2483,19 @@ impl App {
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         close = true;
                     }
-                    if ui.button("Kapat").clicked() {
-                        close = true;
-                    }
+                    ui.horizontal(|ui| {
+                        if is_text && ui.button("📝 Open in Notepad").clicked() {
+                            open_text = true;
+                        }
+                        if ui.button("Kapat").clicked() {
+                            close = true;
+                        }
+                    });
                 });
-                if !close {
+                if open_text {
+                    self.action_open_text_id(e.id.clone());
+                    self.dialog = Dialog::Info { e };
+                } else if !close {
                     self.dialog = Dialog::Info { e };
                 }
             }

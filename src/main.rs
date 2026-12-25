@@ -24,12 +24,14 @@ fn print_help() {
     println!(
         "slfm-desktop — inventory manager for Second Life / OpenSim (Rust + egui)\n\
          \n  --creds <file>    credentials file (default: %LOCALAPPDATA%\\hermes\\slfm\\default.json)\n  \
+           --auto            skip the login screen and connect with the saved credentials\n  \
            --scan            scan the whole inventory on start\n  \
            --shot <png>      save a screenshot and exit\n  \
            --selftest        headless connect/scan/filter/CSV test\n  \
            --csv <file>      CSV output path for --selftest\n  \
            --preset <n>      start with preset n applied (whole-inventory scope)\n  \
-           --write-test      headless: mkdir/copy/rename/delete a temp folder, then clean up\n"
+           --write-test      headless: mkdir/copy/rename/delete a temp folder, then clean up\n  \
+           --text-test <id>  headless: download a notecard/script by item UUID and open it in Notepad\n"
     );
 }
 
@@ -42,6 +44,8 @@ fn main() -> eframe::Result<()> {
     let mut selftest = false;
     let mut preset: Option<usize> = None;
     let mut write_test = false;
+    let mut auto_connect = false;
+    let mut text_test: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -58,6 +62,11 @@ fn main() -> eframe::Result<()> {
                 csv_out = args.get(i).map(PathBuf::from);
             }
             "--scan" => auto_scan = true,
+            "--auto" => auto_connect = true,
+            "--text-test" => {
+                i += 1;
+                text_test = args.get(i).cloned();
+            }
             "--write-test" => {
                 write_test = true;
             }
@@ -74,6 +83,7 @@ fn main() -> eframe::Result<()> {
         }
         i += 1;
     }
+    let explicit_creds = creds.is_some();
     let creds_path = creds.unwrap_or_else(bridge::default_creds);
     let dll = bridge::default_dll();
 
@@ -85,6 +95,10 @@ fn main() -> eframe::Result<()> {
         let code = run_write_test(&creds_path, &dll);
         std::process::exit(code);
     }
+    if let Some(id) = text_test.clone() {
+        let code = run_text_test(&creds_path, &dll, &id);
+        std::process::exit(code);
+    }
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -94,10 +108,11 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     let app_creds = Some(creds_path);
+    let auto_connect = auto_connect || explicit_creds;
     eframe::run_native(
         "slfm-desktop",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, shot.clone(), app_creds.clone(), auto_scan, preset)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, shot.clone(), app_creds.clone(), auto_scan, preset, auto_connect)))),
     )
 }
 
@@ -312,6 +327,54 @@ fn run_selftest(creds: &Path, dll: &Path, csv_out: Option<&Path>) -> i32 {
     b.close();
     println!("== selftest bitti: {:.1} sn ==", t0.elapsed().as_secs_f64());
     0
+}
+
+/// Headless check for the "Open in Notepad" path: download a notecard / script by item UUID,
+/// write the text file and launch Notepad on it.
+fn run_text_test(creds: &Path, dll: &Path, id: &str) -> i32 {
+    println!("== text-test == item {id}");
+    let mut b = match bridge::Bridge::start(creds, dll) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("CONNECTION ERROR: {e}");
+            return 1;
+        }
+    };
+    let res = b.call("readasset", json!({ "id": id }));
+    b.close();
+    let v = match res {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("readasset error: {e}");
+            return 1;
+        }
+    };
+    if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        eprintln!("readasset failed: {v}");
+        return 1;
+    }
+    let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("item").to_string();
+    let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("Notecard").to_string();
+    let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+    let bytes = v.get("bytes").and_then(|x| x.as_u64()).unwrap_or(0);
+    match app::write_text_file(&name, &kind, text) {
+        Ok(path) => {
+            println!("{kind} '{name}' · {bytes} bytes · {} text chars -> {}", text.chars().count(), path.display());
+            println!("first line: {}", text.lines().next().unwrap_or(""));
+            match app::open_in_notepad(&path) {
+                Ok(_) => println!("notepad launched"),
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
 }
 
 /// Write test: create a temp folder in the root, copy an item into it, rename it, then delete it.
